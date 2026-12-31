@@ -2,7 +2,7 @@ from unittest.mock import patch
 
 from django.forms import model_to_dict
 from django.db import IntegrityError, transaction
-from django.test import Client, TestCase
+from django.test import Client, TestCase, override_settings
 from django.contrib.auth.models import User
 from django.urls import reverse
 
@@ -14,6 +14,7 @@ from registration.models import (
     Registration,
     School,
     Workshop,
+    WorkshopPick,
 )
 
 
@@ -686,3 +687,172 @@ class UsersLogoutPOST(TestCase):
 
     def test_logout(self):
         pass
+
+
+class DelegatePicks(TestCase):
+    def setUp(self):
+        self.client = Client()
+        self.url = reverse("registration:delegates_picks")
+        self.workshops = {
+            session: [
+                Workshop.objects.create(
+                    title=f"s{session} {letter}",
+                    description="",
+                    session=session,
+                    location=Location.objects.create(
+                        building="B", room_num=letter, session=session, capacity=1
+                    ),
+                )
+                for letter in "ab"
+            ]
+            for session in (1, 2, 3)
+        }
+        self.delegate = self.make_delegate("a@a.com")
+        self.client.login(username="a@a.com", password="password123")
+
+    def make_delegate(self, email, **kwargs):
+        user = User.objects.create_user(username=email, email=email, password="password123")
+        return Delegate.objects.create(user=user, **kwargs)
+
+    def body(self, first=0, second=0, third=0):
+        body = {
+            "workshop_1_id": self.workshops[1][first].pk,
+            "workshop_2_id": self.workshops[2][second].pk,
+        }
+        if third is not None:
+            body["workshop_3_id"] = self.workshops[3][third].pk
+        return body
+
+    def put(self, body):
+        return self.client.put(self.url, body, content_type="application/json")
+
+    def saved(self, delegate=None):
+        return set(
+            WorkshopPick.objects.filter(delegate=delegate or self.delegate).values_list(
+                "workshop__title", flat=True
+            )
+        )
+
+    def fill(self, workshop):
+        other = self.make_delegate(f"full{workshop.pk}@a.com")
+        Registration.objects.create(delegate=other, workshop=workshop)
+
+    def test_unpaid_delegate_saves_and_reads_back(self):
+        self.assertEqual(self.put(self.body()).status_code, 200)
+        self.assertEqual(self.saved(), {"s1 a", "s2 a", "s3 a"})
+        self.assertFalse(Registration.objects.exists())
+
+        # A fresh session, as after closing the tab or switching device
+        client = Client()
+        client.login(username="a@a.com", password="password123")
+        picks = client.get(self.url).json()["picks"]
+        self.assertEqual([p["session"] for p in picks], [1, 2, 3])
+        self.assertEqual([p["title"] for p in picks], ["s1 a", "s2 a", "s3 a"])
+        self.assertEqual([p["problem"] for p in picks], [None, None, None])
+
+    def test_saving_again_replaces(self):
+        self.put(self.body())
+        self.assertEqual(self.put(self.body(first=1, third=None)).status_code, 200)
+        self.assertEqual(self.saved(), {"s1 b", "s2 a"})
+
+    def test_requires_login(self):
+        self.client.logout()
+        self.assertEqual(self.put(self.body()).status_code, 403)
+        self.assertEqual(self.client.get(self.url).status_code, 403)
+
+    def test_only_touches_own_picks(self):
+        other = self.make_delegate("b@b.com")
+        WorkshopPick.objects.create(delegate=other, workshop=self.workshops[1][1])
+        self.put({**self.body(), "email": "b@b.com"})
+        self.assertEqual(self.saved(other), {"s1 b"})
+        titles = [p["title"] for p in self.client.get(self.url).json()["picks"]]
+        self.assertEqual(titles, ["s1 a", "s2 a", "s3 a"])
+
+    def test_rejected_when_closed(self):
+        RegistrationFlag.objects.update_or_create(
+            label="registration-closed", defaults={"value": True}
+        )
+        self.assertEqual(self.put(self.body()).status_code, 403)
+        self.assertEqual(self.saved(), set())
+
+    def test_failed_save_keeps_earlier_picks(self):
+        self.put(self.body())
+        self.fill(self.workshops[1][1])
+        response = self.put(self.body(first=1))
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["message"], "s1 b is full")
+        self.assertEqual(self.saved(), {"s1 a", "s2 a", "s3 a"})
+
+    def test_bad_input(self):
+        good = self.body()
+        cases = [
+            ({"workshop_1_id": good["workshop_1_id"]}, 400),
+            ({**good, "workshop_2_id": -1}, 400),
+            ({**good, "workshop_1_id": "abc"}, 400),
+            ({**good, "workshop_1_id": good["workshop_2_id"]}, 400),
+            ({**good, "workshop_1_id": 99999}, 404),
+            ([1, 2], 400),
+        ]
+        for body, status in cases:
+            with self.subTest(body=body):
+                self.assertEqual(self.put(body).status_code, status)
+        self.assertEqual(self.saved(), set())
+
+    def test_workshop_without_room_rejected(self):
+        Workshop.objects.filter(pk=self.workshops[1][0].pk).update(location=None)
+        self.assertEqual(self.put(self.body()).status_code, 409)
+
+    def test_reports_pick_that_filled_up_later(self):
+        self.put(self.body())
+        self.fill(self.workshops[2][0])
+        picks = self.client.get(self.url).json()["picks"]
+        self.assertEqual([p["problem"] for p in picks], [None, "s2 a is full", None])
+
+    def test_picks_do_not_use_up_seats(self):
+        self.put(self.body())
+        other = self.make_delegate("b@b.com")
+        self.client.login(username="b@b.com", password="password123")
+        self.assertEqual(self.put(self.body()).status_code, 200)
+        self.assertEqual(self.saved(other), {"s1 a", "s2 a", "s3 a"})
+
+    @override_settings(EVENTBRITE_MOCK_MODE=True)
+    def test_picks_survive_payment_and_clear_on_registration(self):
+        self.put(self.body())
+        response = self.client.post(
+            reverse("registration:verify_payment"),
+            {"order_id": "MOCK_ORDER_bundle_none"},
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.saved(), {"s1 a", "s2 a", "s3 a"})
+
+        response = self.client.post(
+            reverse("registration:delegates"), self.body(), content_type="application/json"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Registration.objects.filter(delegate=self.delegate).count(), 3)
+        self.assertEqual(self.saved(), set())
+        self.assertEqual(self.put(self.body()).status_code, 409)
+
+    def test_failed_registration_keeps_picks(self):
+        self.put(self.body())
+        Delegate.objects.filter(pk=self.delegate.pk).update(
+            payment_status=Delegate.PaymentStatus.PAID,
+            ticket_type=Delegate.TicketType.BUNDLE,
+        )
+        self.fill(self.workshops[1][0])
+        response = self.client.post(
+            reverse("registration:delegates"), self.body(), content_type="application/json"
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.saved(), {"s1 a", "s2 a", "s3 a"})
+
+    def test_admin_lists_paid_delegates_picks(self):
+        self.put(self.body())
+        User.objects.create_superuser("root", "root@a.com", "password123")
+        self.client.login(username="root", password="password123")
+        url = reverse("admin:registration_workshoppick_changelist")
+        self.assertContains(self.client.get(url), "s1 a")
+        self.assertNotContains(
+            self.client.get(url, {"delegate__payment_status__exact": "paid"}), "s1 a - session"
+        )

@@ -215,6 +215,30 @@ class Registration(models.Model):
         ]
 
 
+class WorkshopPick(models.Model):
+    """
+    A workshop a delegate has chosen but isn't registered for yet, saved
+    before they pay so a closed tab or failed checkout can't lose it.
+    Not a seat: picks never count toward capacity. Cleared when the delegate
+    is registered. A row here for a paid delegate means they paid but never
+    finished registering.
+    """
+    delegate = models.ForeignKey(Delegate, on_delete=models.CASCADE)
+    workshop = models.ForeignKey(Workshop, on_delete=models.CASCADE)
+    saved_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["delegate", "workshop"],
+                name="unique_pick_per_delegate_workshop",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.delegate} - {self.workshop}"
+
+
 class FacilitatorRegistration(models.Model):
     """
     Links facilitators to workshops.
