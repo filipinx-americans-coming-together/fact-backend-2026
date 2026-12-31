@@ -164,7 +164,8 @@ class RegistrationAdminChecksTest(TestCase):
     def test_duplicate_workshop_blocked(self):
         response = self._add_row(self.delegate, self.s1_a)
 
-        self.assertContains(response, "is listed more than once")
+        # The unique constraint reports this before registration_problems does.
+        self.assertContains(response, "Please correct the duplicate")
         self.assertEqual(Registration.objects.filter(delegate=self.delegate).count(), 1)
 
     def test_full_workshop_blocked(self):

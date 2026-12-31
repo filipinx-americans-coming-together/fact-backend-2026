@@ -1,4 +1,6 @@
 import json
+import logging
+
 import environ
 
 from django.http import HttpResponse, JsonResponse
@@ -13,6 +15,7 @@ from django.utils import timezone
 from django.contrib.auth.password_validation import validate_password
 from django.db import transaction
 
+from fact_admin.models import RegistrationFlag
 from registration import serializers
 from registration.models import (
     Delegate,
@@ -29,6 +32,8 @@ from registration.models import (
 env = environ.Env()
 environ.Env.read_env()
 
+logger = logging.getLogger(__name__)
+
 
 def _lock_and_register_workshops(delegate, requested_ids, replace_existing):
     """
@@ -43,10 +48,11 @@ def _lock_and_register_workshops(delegate, requested_ids, replace_existing):
     replace_existing=True excludes the delegate's own current registrations
     from the capacity count (re-picking a session you already hold isn't
     "taking someone else's seat") and replaces them with `requested_ids`
-    atomically — used when an existing delegate is changing their picks.
+    atomically — used whenever the delegate might already have picks,
+    including a repeated press of Register.
     replace_existing=False just creates registrations for `requested_ids`
-    with no exclusion or cleanup — used for a delegate with no existing
-    registrations yet (fresh signup, or a day-of account).
+    with no exclusion or cleanup — only for a delegate who can't have any
+    registrations yet (a day-of account created in the same request).
 
     Returns None on success, or a JsonResponse describing the first
     failure (unknown workshop, duplicate session, or a full workshop).
@@ -54,6 +60,10 @@ def _lock_and_register_workshops(delegate, requested_ids, replace_existing):
     function while relying on its capacity guarantee.
     """
     with transaction.atomic():
+        # Lock the delegate first, so two submissions from the same person
+        # (a double click, two tabs) run one after the other.
+        Delegate.objects.select_for_update().get(pk=delegate.pk)
+
         workshops_by_id = {
             w.pk: w
             for w in Workshop.objects.select_for_update().filter(
@@ -247,16 +257,28 @@ def delegate_me(request):
 
 def delegates(request):
     """
-    POST: Register an existing delegate for workshops
+    POST: Register the logged-in delegate for workshops
     Required fields:
-        - email: Email (used as username)
         - workshop_1_id, workshop_2_id, workshop_3_id: Workshop selections
-    Returns 400 for invalid data, 409 for full workshop, 404 if user is not found
+    Registers whoever is logged in; an email in the body is ignored, since
+    anyone could send someone else's. Submitting again replaces the
+    delegate's picks; leaving out session 3 keeps a session 3 pick they hold.
+    Returns 400 for invalid data, 402 if unpaid, 403 if not logged in as a
+    delegate or registration is closed, 409 for full workshop
     """
     if request.method == "POST":
+        user = request.user
+
+        if not user.is_authenticated or not hasattr(user, "delegate"):
+            return JsonResponse({"message": "No delegate logged in"}, status=403)
+
+        if RegistrationFlag.objects.filter(
+            label="registration-closed", value=True
+        ).exists():
+            return JsonResponse({"message": "Registration is closed"}, status=403)
+
         data = json.loads(request.body)
 
-        email = data.get("email")
         workshop_1_id = data.get("workshop_1_id")
         workshop_2_id = data.get("workshop_2_id")
         workshop_3_id = data.get("workshop_3_id")
@@ -273,12 +295,6 @@ def delegates(request):
         #         {"message": "Must register for all three sessions"}, status=400
         #     )
 
-        # check user exists
-        try:
-            user = User.objects.get(email=email)
-        except User.DoesNotExist:
-            return JsonResponse({"message": "User not found"}, status=404)
-
         delegate = user.delegate
 
         if delegate.payment_status != Delegate.PaymentStatus.PAID or delegate.ticket_type not in (
@@ -289,9 +305,15 @@ def delegates(request):
                 {"message": "Payment required before workshop registration"}, status=402
             )
 
+        # Submitting without a session 3 pick must not drop one already held.
+        if len(workshop_ids) == 2:
+            workshop_ids += Registration.objects.filter(
+                delegate=delegate, workshop__session=3
+            ).values_list("workshop_id", flat=True)[:1]
+
         try:
             error = _lock_and_register_workshops(
-                delegate, workshop_ids, replace_existing=False
+                delegate, workshop_ids, replace_existing=True
             )
             if error:
                 return error
@@ -303,9 +325,6 @@ def delegates(request):
             workshop = Workshop.objects.get(pk=workshop_id)
             workshop_details[workshop.session] = workshop.title
 
-        # login
-        login(request, user)
-
         # send email
         subject = f"FACT 2026 Registration Confirmation - {user.first_name} {user.last_name}"
 
@@ -315,9 +334,14 @@ def delegates(request):
 
         body = f"Thank you for registering for FACT 2026!\n\nYou have registered for the following workshops\n\n{registration_details}\nTo update your personal information, change workshops, and view up to date conference information, visit fact.psauiuc.org/my-fact/dashboard.\nWant to connect with other delegates? Follow @factcommitments on Instagram to see who's committed to FACT!\nFill out https://forms.gle/kdNzP5bDyxdtPxSG8 to be posted!"
         from_email = env("EMAIL_HOST_USER")
-        to_email = [email]
+        to_email = [user.email]
 
-        send_mail(subject, body, from_email, to_email)
+        # The workshops are already saved, so a failed email must not look
+        # like a failed registration.
+        try:
+            send_mail(subject, body, from_email, to_email)
+        except Exception:
+            logger.exception("Confirmation email to delegate %s failed", delegate.pk)
 
         return HttpResponse(
             serializers.serialize_user(user), content_type="application/json"
