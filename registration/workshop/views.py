@@ -13,6 +13,7 @@ from registration.models import (
     Location,
     Workshop,
 )
+from registration.permissions import admin_required_response
 from ..management.commands.matchworkshoplocations import set_locations
 
 from django.core import serializers as django_serializers
@@ -28,15 +29,19 @@ environ.Env.read_env()
 def workshops(request):
     """
     GET: List all workshops
-    POST: Create new workshop
+    POST: Create new workshop (admin only)
     Required fields:
         - title: Workshop name
         - description: Workshop description
         - session: Workshop session number (1-3)
         - location: Location ID (optional)
-    Returns 400 for invalid data, 409 for duplicate workshop
+    Returns 403 for non-admin, 400 for invalid data, 409 for duplicate workshop
     """
     if request.method == "POST":
+        denied = admin_required_response(request)
+        if denied:
+            return denied
+
         try:
             data = json.loads(request.body)
 
@@ -329,14 +334,14 @@ def workshops_bulk(request):
 def workshop_id(request, id):
     """
     GET: Get workshop by ID
-    PUT: Update workshop
-    DELETE: Delete workshop
+    PUT: Update workshop (admin only)
+    DELETE: Delete workshop and its registrations (admin only)
     Required fields for PUT:
         - title: Workshop name
         - description: Workshop description
         - session: Workshop session number
         - location: Location ID (optional)
-    Returns 404 if not found, 400 for invalid data
+    Returns 403 for non-admin, 404 if not found, 400 for invalid data
     """
     workshop = get_object_or_404(Workshop, pk=id)
 
@@ -349,6 +354,10 @@ def workshop_id(request, id):
             content_type="application/json",
         )
     elif request.method == "PUT":
+        denied = admin_required_response(request)
+        if denied:
+            return denied
+
         try:
             # TODO integrity checks
             data = json.loads(request.body)
@@ -365,6 +374,10 @@ def workshop_id(request, id):
         except json.JSONDecodeError:
             return JsonResponse({"message": "Invalid JSON"}, status=400)
     elif request.method == "DELETE":
+        denied = admin_required_response(request)
+        if denied:
+            return denied
+
         workshop.delete()
         return JsonResponse({"message": "success"}, status=200)
     else:

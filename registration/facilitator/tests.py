@@ -2,7 +2,7 @@ import json
 
 from django.test import Client, TestCase
 from django.urls import reverse
-from django.contrib.auth.models import User
+from django.contrib.auth.models import Group, User
 
 from registration.models import Delegate, WorkshopPick
 from registration.models import Facilitator
@@ -30,6 +30,17 @@ class FacilitatorAPITestCase(TestCase):
         self.setup_url = reverse('registration:facilitators_set_up')
         self.register_url = reverse('registration:register_facilitator')
 
+    def login_admin(self):
+        admin = User.objects.create_user(username="admin", password="password")
+        admin.groups.add(Group.objects.get_or_create(name="FACTAdmin")[0])
+        self.client.force_login(admin)
+
+    def login_as_new_name(self):
+        """Log in a facilitator whose account lists "New Name"."""
+        self.facilitator1.facilitators = ["New Name"]
+        self.facilitator1.save()
+        self.client.force_login(self.user1)
+
     def test_get_facilitator(self):
         self.client.login(username='facilitator1', password='password')
         
@@ -38,6 +49,7 @@ class FacilitatorAPITestCase(TestCase):
         self.assertContains(response, "Facilitator One")
 
     def test_post_facilitator(self):
+        self.login_admin()
         data = {
             "f_name": "New",
             "l_name": "Facilitator",
@@ -78,6 +90,7 @@ class FacilitatorAPITestCase(TestCase):
             Facilitator.objects.get(pk=self.facilitator1.pk)
 
     def test_post_facilitator_already_exists(self):
+        self.login_admin()
         data = {
             "f_name": "Facilitator",
             "l_name": "One",
@@ -135,36 +148,42 @@ class FacilitatorAPITestCase(TestCase):
         self.assertTrue(FacilitatorWorkshop.objects.filter(facilitator=self.facilitator3, workshop=self.workshop).exists())
 
     def test_post_missing_first_name(self):
+        self.login_admin()
         data = {"l_name": "Three", "email": "new@example.com", "password": "password123", "workshops": []}
         response = self.client.post(self.facilitator_url, json.dumps(data), content_type="application/json")
         self.assertEqual(response.status_code, 400)
         self.assertIn("First name must be at least one character", response.json().get("message", ""))
 
     def test_post_missing_last_name(self):
+        self.login_admin()
         data = {"f_name": "Fac", "email": "new@example.com", "password": "password123", "workshops": []}
         response = self.client.post(self.facilitator_url, json.dumps(data), content_type="application/json")
         self.assertEqual(response.status_code, 400)
         self.assertIn("Last name must be at least one character", response.json().get("message", ""))
 
     def test_post_invalid_email(self):
+        self.login_admin()
         data = {"f_name": "Fac", "l_name": "Three", "email": "bademail", "password": "password123", "workshops": []}
         response = self.client.post(self.facilitator_url, json.dumps(data), content_type="application/json")
         self.assertEqual(response.status_code, 400)
         self.assertIn("Invalid email", response.json().get("message", ""))
 
     def test_post_email_already_in_use(self):
+        self.login_admin()
         data = {"f_name": "Fac", "l_name": "Three", "email": "facilitator3@example.com", "password": "password123", "workshops": []}
         response = self.client.post(self.facilitator_url, json.dumps(data), content_type="application/json")
         self.assertEqual(response.status_code, 400)
         self.assertIn("Email already in use", response.json().get("message", ""))
 
     def test_post_weak_password(self):
+        self.login_admin()
         data = {"f_name": "Fac", "l_name": "Three", "email": "new@example.com", "password": "123", "workshops": []}
         response = self.client.post(self.facilitator_url, json.dumps(data), content_type="application/json")
         self.assertEqual(response.status_code, 400)
         self.assertIn("Password is not strong enough", response.json().get("message", ""))
 
     def test_post_valid_with_workshops(self):
+        self.login_admin()
         data = {"f_name": "Fac", "l_name": "Three", "email": "new2@example.com", "password": "Xk9$mVq2pL7zW", "workshops": [self.workshop.pk]}
         response = self.client.post(self.facilitator_url, json.dumps(data), content_type="application/json")
         self.assertEqual(response.status_code, 200)
@@ -235,6 +254,7 @@ class FacilitatorAPITestCase(TestCase):
         self.assertIn("Invalid set up token", response.json().get("message", ""))
 
     def test_register_facilitator_missing_fields(self):
+        self.login_as_new_name()
         # register_facilitator only handles PUT (see its docstring/method
         # check) — GET is separately covered by
         # test_register_facilitator_method_not_allowed below
@@ -248,6 +268,7 @@ class FacilitatorAPITestCase(TestCase):
         self.assertIn("method not allowed", response.json().get("message", ""))
 
     def test_register_facilitator_success(self):
+        self.login_as_new_name()
         location = Location.objects.create(building="B", room_num="1", capacity=5, session=1)
         workshop = Workshop.objects.create(title="Capped Workshop", description="d", session=1, location=location)
 
@@ -262,6 +283,7 @@ class FacilitatorAPITestCase(TestCase):
         )
 
     def test_register_facilitator_rejects_duplicate_session(self):
+        self.login_as_new_name()
         location_a = Location.objects.create(building="B", room_num="1", capacity=5, session=1)
         location_b = Location.objects.create(building="B", room_num="2", capacity=5, session=1)
         workshop_a = Workshop.objects.create(title="A", description="d", session=1, location=location_a)
@@ -274,6 +296,7 @@ class FacilitatorAPITestCase(TestCase):
         self.assertIn("single session", response.json().get("message", ""))
 
     def test_register_facilitator_rejects_full_workshop(self):
+        self.login_as_new_name()
         location = Location.objects.create(building="B", room_num="1", capacity=1, session=1)
         workshop = Workshop.objects.create(title="Full Workshop", description="d", session=1, location=location)
         FacilitatorRegistration.objects.create(facilitator_name="Existing", workshop_id=workshop.pk)
@@ -285,6 +308,7 @@ class FacilitatorAPITestCase(TestCase):
         self.assertIn("is full", response.json().get("message", ""))
 
     def test_register_facilitator_full_or_held_workshop_keeps_old_picks(self):
+        self.login_as_new_name()
         rooms = [Location.objects.create(building="B", room_num=str(n), capacity=1, session=n) for n in (1, 2)]
         old = Workshop.objects.create(title="Old", description="d", session=1, location=rooms[0])
         held = Workshop.objects.create(title="Held", description="d", session=2, location=rooms[1])
@@ -302,6 +326,7 @@ class FacilitatorAPITestCase(TestCase):
         )
 
     def test_register_facilitator_rejects_workshop_without_room_and_keeps_old_picks(self):
+        self.login_as_new_name()
         location = Location.objects.create(building="B", room_num="1", capacity=5, session=1)
         old = Workshop.objects.create(title="Old", description="d", session=1, location=location)
         FacilitatorRegistration.objects.create(facilitator_name="New Name", workshop_id=old.pk)
@@ -316,8 +341,54 @@ class FacilitatorAPITestCase(TestCase):
         )
 
     def test_register_facilitator_unknown_workshop(self):
+        self.login_as_new_name()
         data = {"facilitator_name": "New Name", "workshops": [999999]}
         response = self.client.put(self.register_url, json.dumps(data), content_type="application/json")
 
         self.assertEqual(response.status_code, 404)
         self.assertIn("Workshop not found", response.json().get("message", ""))
+
+    def test_create_facilitator_requires_admin(self):
+        data = json.dumps({
+            "f_name": "New", "l_name": "Person", "email": "new@example.com",
+            "password": "Xk9$mVq2pL7zW", "workshops": [self.workshop.pk],
+        })
+        facilitator_client = Client()
+        facilitator_client.force_login(self.user1)
+
+        for client in (Client(), facilitator_client):
+            response = client.post(self.facilitator_url, data, content_type="application/json")
+            self.assertEqual(response.status_code, 403)
+
+        self.assertFalse(User.objects.filter(email="new@example.com").exists())
+        self.assertEqual(Facilitator.objects.count(), 4)
+
+    def test_admin_creating_facilitator_stays_logged_in(self):
+        self.login_admin()
+        data = json.dumps({
+            "f_name": "New", "l_name": "Person", "email": "new@example.com",
+            "password": "Xk9$mVq2pL7zW",
+        })
+        response = self.client.post(self.facilitator_url, data, content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.client.session["_auth_user_id"], str(User.objects.get(username="admin").pk)
+        )
+
+    def test_register_requires_a_facilitator_with_that_name(self):
+        room = Location.objects.create(building="B", room_num="1", capacity=5, session=1)
+        workshop = Workshop.objects.create(title="A", description="d", session=1, location=room)
+        FacilitatorRegistration.objects.create(facilitator_name="New Name", workshop=workshop)
+        delegate_user = User.objects.create_user(username="d@example.com")
+        Delegate.objects.create(user=delegate_user)
+        data = json.dumps({"facilitator_name": "New Name", "workshops": []})
+
+        # Nobody, a delegate, and a facilitator without "New Name" on their account
+        for user in (None, delegate_user, self.user2):
+            client = Client()
+            if user:
+                client.force_login(user)
+            response = client.put(self.register_url, data, content_type="application/json")
+            self.assertEqual(response.status_code, 403)
+
+        self.assertTrue(FacilitatorRegistration.objects.filter(facilitator_name="New Name").exists())
