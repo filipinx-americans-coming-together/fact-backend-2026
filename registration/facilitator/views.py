@@ -21,6 +21,7 @@ from registration.accounts import (
     email_in_use,
     normalize_email,
 )
+from registration.permissions import admin_required_response
 from registration.models import (
     AccountSetUp,
     Facilitator,
@@ -35,7 +36,8 @@ from registration.models import (
 def facilitators(request):
     """
     GET: List all facilitators
-    POST: Create new facilitator account
+    POST: Create new facilitator account (admin only; facilitators themselves
+        use the emailed set-up link)
     PUT: Update current facilitator profile
     DELETE: Delete current facilitator account
     Required fields for POST:
@@ -129,6 +131,10 @@ def facilitators(request):
         )
 
     elif request.method == "POST":
+        denied = admin_required_response(request)
+        if denied:
+            return denied
+
         data = json.loads(request.body)
 
         f_name = data.get("f_name")
@@ -179,9 +185,6 @@ def facilitators(request):
             FacilitatorWorkshop.objects.create(
                 facilitator=facilitator, workshop=workshop
             )
-
-        # login
-        login(request, user)
 
         return HttpResponse(
             serializers.serialize_facilitator(facilitator),
@@ -370,12 +373,18 @@ def create_facilitator_account(department_name):
 
 def register_facilitator(request):
     """
-    PUT: Register new facilitator account
+    PUT: Set which workshops one of the logged-in facilitator's people attends
     Required fields:
-        - department_name: Department name
-    Returns 400 for invalid data
+        - facilitator_name: One of the names on that facilitator's account
+        - workshops: List of workshop IDs
+    Returns 403 if not logged in as a facilitator or the name isn't theirs,
+    400 for invalid data, 409 for a full workshop
     """
     if request.method == "PUT":
+        user = request.user
+        if not user.is_authenticated or not hasattr(user, "facilitator"):
+            return JsonResponse({"message": "No facilitator logged in"}, status=403)
+
         data = json.loads(request.body)
 
         workshops = data.get("workshops")
@@ -386,15 +395,13 @@ def register_facilitator(request):
                 {"message": "Must provide facilitator name and workshop"}, status=400
             )
 
-        # if facilitator_name not in [
-        #     name.strip() for name in facilitator.facilitators.split(",")
-        # ]:
-        #     return JsonResponse(
-        #         {
-        #             "message": f"Could not find facilitator with the name '{facilitator_name}'"
-        #         },
-        #         status=404,
-        #     )
+        # Registrations are stored by name alone, so without this one
+        # facilitator could change another's workshops.
+        names = {str(name).strip() for name in user.facilitator.facilitators}
+        if str(facilitator_name).strip() not in names:
+            return JsonResponse(
+                {"message": "That name isn't on your facilitator account"}, status=403
+            )
 
         requested_ids = sorted({int(workshop) for workshop in workshops if workshop})
 

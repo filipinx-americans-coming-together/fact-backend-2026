@@ -2,6 +2,7 @@ import json
 from django.http import HttpResponse, JsonResponse
 
 from registration.models import Location
+from registration.permissions import admin_required_response
 from django.core.exceptions import ValidationError
 from django.core import serializers as django_serializers
 
@@ -28,15 +29,19 @@ def validate_location_data(data):
 def locations(request):
     """
     GET: List all locations
-    POST: Create new location
+    POST: Create new location (admin only)
     Required fields:
         - room_num: Room identifier
         - building: Building name
         - capacity: Maximum capacity
         - session: Workshop session number
-    Returns 400 for invalid data, 409 for duplicate location
+    Returns 403 for non-admin, 400 for invalid data, 409 for duplicate location
     """
     if request.method == "POST":
+        denied = admin_required_response(request)
+        if denied:
+            return denied
+
         try:
             data = json.loads(request.body)
         except json.JSONDecodeError:
@@ -85,19 +90,24 @@ def locations(request):
 def location_id(request, id):
     """
     GET: Get location by ID
-    PUT: Update location
-    DELETE: Delete location
+    PUT: Update location (admin only)
+    DELETE: Delete location, its workshop and that workshop's registrations
+        (admin only)
     Required fields for PUT:
         - room_num: Room identifier
         - building: Building name
         - capacity: Maximum capacity
         - session: Workshop session number
-    Returns 404 if not found, 400 for invalid data
+    Returns 403 for non-admin, 404 if not found, 400 for invalid data
     """
     if request.method == "GET":
         data = django_serializers.serialize("json", Location.objects.filter(id=id))
         return HttpResponse(data, content_type="application/json")
     elif request.method == "PUT":
+        denied = admin_required_response(request)
+        if denied:
+            return denied
+
         try:
             data = json.loads(request.body)
             location = Location.objects.get(id=id)
@@ -130,6 +140,10 @@ def location_id(request, id):
         except json.JSONDecodeError:
             return JsonResponse({"message": "Invalid JSON"}, status=400)
     elif request.method == "DELETE":
+        denied = admin_required_response(request)
+        if denied:
+            return denied
+
         Location.objects.filter(id=id).delete()
         return JsonResponse({"message": "Success"})
     else:
