@@ -206,6 +206,14 @@ class Registration(models.Model):
     delegate = models.ForeignKey(Delegate, on_delete=models.CASCADE)
     workshop = models.ForeignKey(Workshop, on_delete=models.CASCADE)
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["delegate", "workshop"],
+                name="unique_registration_per_delegate_workshop",
+            )
+        ]
+
 
 class FacilitatorRegistration(models.Model):
     """

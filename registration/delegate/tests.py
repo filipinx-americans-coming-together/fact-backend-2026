@@ -1,8 +1,12 @@
+from unittest.mock import patch
+
 from django.forms import model_to_dict
+from django.db import IntegrityError, transaction
 from django.test import Client, TestCase
 from django.contrib.auth.models import User
 from django.urls import reverse
 
+from fact_admin.models import RegistrationFlag
 from registration.models import (
     Delegate,
     Location,
@@ -140,6 +144,7 @@ class DelegatesPOST(TestCase):
         }
 
         self.url = reverse("registration:delegates")
+        self.client.force_login(self.user)
 
     def test_register_workshops_success(self):
         response = self.client.post(
@@ -163,12 +168,160 @@ class DelegatesPOST(TestCase):
             ).exists()
         )
 
-    def test_register_workshops_user_not_found(self):
+    def test_logged_out_request_rejected(self):
+        """Knowing a paid delegate's email must not register or log in as them"""
+        self.client.logout()
+
+        response = self.client.post(
+            self.url, self.good_data, content_type="application/json"
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertNotIn("_auth_user_id", self.client.session)
+        self.assertFalse(Registration.objects.exists())
+
+    def test_email_in_body_cannot_target_another_delegate(self):
+        other_user = User.objects.create_user(
+            username="other@email.com", email="other@email.com", password="password123"
+        )
+        other_delegate = Delegate.objects.create(
+            user=other_user,
+            school=self.school,
+            payment_status=Delegate.PaymentStatus.PAID,
+            ticket_type=Delegate.TicketType.BUNDLE,
+        )
         data = self.good_data.copy()
-        data["email"] = "nonexistent@email.com"
+        data["email"] = other_user.email
 
         response = self.client.post(self.url, data, content_type="application/json")
-        self.assertEqual(response.status_code, 404)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            int(self.client.session["_auth_user_id"]), self.user.pk
+        )
+        self.assertFalse(Registration.objects.filter(delegate=other_delegate).exists())
+        self.assertEqual(Registration.objects.filter(delegate=self.delegate).count(), 3)
+
+    def test_non_delegate_rejected(self):
+        self.client.force_login(User.objects.create(username="not-a-delegate"))
+
+        response = self.client.post(
+            self.url, self.good_data, content_type="application/json"
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_registration_closed_rejected(self):
+        RegistrationFlag.objects.create(label="registration-closed", value=True)
+
+        response = self.client.post(
+            self.url, self.good_data, content_type="application/json"
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(Registration.objects.exists())
+
+    def test_registration_closed_flag_off_allows_registration(self):
+        RegistrationFlag.objects.create(label="registration-closed", value=False)
+
+        response = self.client.post(
+            self.url, self.good_data, content_type="application/json"
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_registering_twice_takes_one_seat(self):
+        # The last seat, so the second press also must not see itself as "full"
+        self.workshop_1.location.capacity = 1
+        self.workshop_1.location.save()
+
+        for _ in range(2):
+            response = self.client.post(
+                self.url, self.good_data, content_type="application/json"
+            )
+            self.assertEqual(response.status_code, 200)
+
+        self.assertEqual(Registration.objects.filter(delegate=self.delegate).count(), 3)
+
+    def test_registering_again_replaces_picks(self):
+        location = Location.objects.create(
+            building="Building", room_num="99", session=1, capacity=10
+        )
+        new_pick = Workshop.objects.create(
+            title="new", description="description", location=location, session=1
+        )
+        self.client.post(self.url, self.good_data, content_type="application/json")
+
+        data = self.good_data.copy()
+        data["workshop_1_id"] = new_pick.pk
+        self.client.post(self.url, data, content_type="application/json")
+
+        self.assertEqual(
+            set(
+                Registration.objects.filter(delegate=self.delegate).values_list(
+                    "workshop_id", flat=True
+                )
+            ),
+            {new_pick.pk, self.workshop_2.pk, self.workshop_3.pk},
+        )
+
+    def test_registering_without_session_3(self):
+        data = self.good_data.copy()
+        del data["workshop_3_id"]
+
+        response = self.client.post(self.url, data, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Registration.objects.filter(delegate=self.delegate).count(), 2)
+
+    def test_leaving_out_session_3_keeps_existing_pick(self):
+        self.client.post(self.url, self.good_data, content_type="application/json")
+
+        data = self.good_data.copy()
+        data["workshop_3_id"] = -1
+        response = self.client.post(self.url, data, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Registration.objects.filter(delegate=self.delegate).count(), 3)
+
+    def test_failed_change_keeps_existing_picks(self):
+        location = Location.objects.create(
+            building="Building", room_num="98", session=1, capacity=0
+        )
+        full = Workshop.objects.create(
+            title="full", description="description", location=location, session=1
+        )
+        self.client.post(self.url, self.good_data, content_type="application/json")
+
+        data = self.good_data.copy()
+        data["workshop_1_id"] = full.pk
+        response = self.client.post(self.url, data, content_type="application/json")
+
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(
+            Registration.objects.filter(
+                delegate=self.delegate, workshop=self.workshop_1
+            ).exists()
+        )
+
+    def test_email_failure_still_reports_success(self):
+        with patch(
+            "registration.delegate.views.send_mail", side_effect=OSError("smtp down")
+        ), self.assertLogs("registration.delegate.views", level="ERROR"):
+            response = self.client.post(
+                self.url, self.good_data, content_type="application/json"
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Registration.objects.filter(delegate=self.delegate).count(), 3)
+
+    def test_database_rejects_duplicate_registration(self):
+        Registration.objects.create(delegate=self.delegate, workshop=self.workshop_1)
+
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Registration.objects.create(
+                delegate=self.delegate, workshop=self.workshop_1
+            )
 
     def test_full_workshops(self):
         # set capacity of location to 1, and register someone else first
