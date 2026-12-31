@@ -441,9 +441,13 @@ def register_facilitator(request):
                     + FacilitatorRegistration.objects.filter(
                         workshop_id=workshop_id
                     ).count()
+                    + workshop_obj.seats_held()
                 )
 
                 if capacity >= workshop_obj.location.capacity:
+                    # Returning alone would commit the delete above and lose
+                    # the workshops they already had.
+                    transaction.set_rollback(True)
                     return JsonResponse(
                         {"message": f"{workshop_obj.title} is full"}, status=409
                     )

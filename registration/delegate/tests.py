@@ -1,12 +1,17 @@
+import threading
+from datetime import timedelta
+from unittest import skipUnless
 from unittest.mock import patch
 
 from django.forms import model_to_dict
-from django.db import IntegrityError, transaction
-from django.test import Client, TestCase
+from django.db import IntegrityError, connection, transaction
+from django.test import Client, TestCase, TransactionTestCase
+from django.utils import timezone
 from django.contrib.auth.models import User
 from django.urls import reverse
 
 from fact_admin.models import RegistrationFlag
+from registration.admin import registration_problems
 from registration.models import (
     Delegate,
     Location,
@@ -808,12 +813,86 @@ class DelegatePicks(TestCase):
         picks = self.client.get(self.url).json()["picks"]
         self.assertEqual([p["problem"] for p in picks], [None, "s2 a is full", None])
 
-    def test_picks_do_not_use_up_seats(self):
+    def expire(self, minutes_ago, delegate=None):
+        WorkshopPick.objects.filter(delegate=delegate or self.delegate).update(
+            held_until=timezone.now() - timedelta(minutes=minutes_ago)
+        )
+
+    def as_other(self):
+        self.other = self.make_delegate("b@b.com")
+        self.client.login(username="b@b.com", password="password123")
+
+    def test_saving_holds_the_last_seat(self):
+        self.put(self.body())
+        self.as_other()
+        response = self.put(self.body())
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("held by people checking out", response.json()["message"])
+        self.assertEqual(self.saved(self.other), set())
+        self.assertEqual(self.put(self.body(1, 1, 1)).status_code, 200)
+
+    def test_hold_length_and_renewal(self):
+        self.assertAlmostEqual(
+            self.put(self.body()).json()["hold_seconds_left"], 15 * 60, delta=5
+        )
+        self.expire(-2)
+        self.assertAlmostEqual(
+            self.client.get(self.url).json()["hold_seconds_left"], 120, delta=5
+        )
+        self.assertAlmostEqual(
+            self.put(self.body()).json()["hold_seconds_left"], 15 * 60, delta=5
+        )
+
+    def test_hold_survives_the_grace_period_only(self):
+        self.put(self.body())
+        self.as_other()
+        self.expire(4)
+        self.assertEqual(self.put(self.body()).status_code, 409)
+        self.expire(6)
+        self.assertEqual(self.put(self.body()).status_code, 200)
+
+    def test_expired_hold_keeps_picks(self):
+        self.put(self.body())
+        self.expire(6)
+        data = self.client.get(self.url).json()
+        self.assertEqual(data["hold_seconds_left"], 0)
+        self.assertEqual([p["problem"] for p in data["picks"]], [None, None, None])
+        self.assertEqual(len(data["picks"]), 3)
+
+    def test_changing_picks_frees_the_old_seat(self):
+        self.put(self.body())
+        self.put(self.body(1, 1, 1))
+        self.as_other()
+        self.assertEqual(self.put(self.body()).status_code, 200)
+
+    def test_register_respects_other_peoples_holds_but_not_your_own(self):
+        self.put(self.body())
+        paid = {
+            "payment_status": Delegate.PaymentStatus.PAID,
+            "ticket_type": Delegate.TicketType.BUNDLE,
+        }
+        url = reverse("registration:delegates")
+        self.as_other()
+        Delegate.objects.update(**paid)
+        response = self.client.post(url, self.body(), content_type="application/json")
+        self.assertEqual(response.status_code, 409)
+        self.client.login(username="a@a.com", password="password123")
+        response = self.client.post(url, self.body(), content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+
+    def test_public_workshop_reports_held_seats(self):
+        self.put(self.body())
+        url = reverse("registration:workshop_id", args=[self.workshops[1][0].pk])
+        data = self.client.get(url).json()
+        self.assertEqual((data["registrations"], data["seats_held"]), (0, 1))
+        self.expire(6)
+        self.assertEqual(self.client.get(url).json()["seats_held"], 0)
+
+    def test_admin_edit_respects_holds(self):
         self.put(self.body())
         other = self.make_delegate("b@b.com")
-        self.client.login(username="b@b.com", password="password123")
-        self.assertEqual(self.put(self.body()).status_code, 200)
-        self.assertEqual(self.saved(other), {"s1 a", "s2 a", "s3 a"})
+        self.assertIn("1 held", registration_problems(other, [self.workshops[1][0]])[0])
+        self.assertEqual(registration_problems(self.delegate, [self.workshops[1][0]]), [])
 
     def test_registering_clears_picks_and_blocks_new_ones(self):
         self.put(self.body())
@@ -851,3 +930,47 @@ class DelegatePicks(TestCase):
         self.assertNotContains(
             self.client.get(url, {"delegate__payment_status__exact": "paid"}), "s1 a - session"
         )
+
+
+@skipUnless(connection.vendor == "postgresql", "SQLite has no row locks")
+class SeatHoldRace(TransactionTestCase):
+    def test_many_people_saving_for_the_last_seats(self):
+        workshops = [
+            Workshop.objects.create(
+                title=f"s{s}",
+                description="",
+                session=s,
+                location=Location.objects.create(
+                    building="B", room_num="1", session=s, capacity=2
+                ),
+            )
+            for s in (1, 2, 3)
+        ]
+        clients = []
+        for i in range(6):
+            user = User.objects.create_user(username=f"{i}@a.com", email=f"{i}@a.com")
+            Delegate.objects.create(user=user)
+            clients.append(Client())
+            clients[-1].force_login(user)
+        body = {f"workshop_{w.session}_id": w.pk for w in workshops}
+        barrier = threading.Barrier(len(clients))
+        statuses = []
+
+        def save(client):
+            try:
+                barrier.wait()
+                statuses.append(
+                    client.put(
+                        reverse("registration:delegates_picks"),
+                        body,
+                        content_type="application/json",
+                    ).status_code
+                )
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=save, args=(c,)) for c in clients]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual(sorted(statuses), [200, 200, 409, 409, 409, 409])
+        self.assertEqual([w.seats_held() for w in workshops], [2, 2, 2])

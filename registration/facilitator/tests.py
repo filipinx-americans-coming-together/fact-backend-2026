@@ -4,6 +4,7 @@ from django.test import Client, TestCase
 from django.urls import reverse
 from django.contrib.auth.models import User
 
+from registration.models import Delegate, WorkshopPick
 from registration.models import Facilitator
 from registration.models import FacilitatorRegistration
 from registration.models import FacilitatorWorkshop
@@ -282,6 +283,23 @@ class FacilitatorAPITestCase(TestCase):
 
         self.assertEqual(response.status_code, 409)
         self.assertIn("is full", response.json().get("message", ""))
+
+    def test_register_facilitator_full_or_held_workshop_keeps_old_picks(self):
+        rooms = [Location.objects.create(building="B", room_num=str(n), capacity=1, session=n) for n in (1, 2)]
+        old = Workshop.objects.create(title="Old", description="d", session=1, location=rooms[0])
+        held = Workshop.objects.create(title="Held", description="d", session=2, location=rooms[1])
+        FacilitatorRegistration.objects.create(facilitator_name="New Name", workshop_id=old.pk)
+        delegate = Delegate.objects.create(user=User.objects.create_user(username="d@d.com"))
+        WorkshopPick.objects.create(delegate=delegate, workshop=held, held_until=WorkshopPick.new_hold())
+
+        data = {"facilitator_name": "New Name", "workshops": [held.pk]}
+        response = self.client.put(self.register_url, json.dumps(data), content_type="application/json")
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            list(FacilitatorRegistration.objects.values_list("facilitator_name", "workshop_id")),
+            [("New Name", old.pk)],
+        )
 
     def test_register_facilitator_rejects_workshop_without_room_and_keeps_old_picks(self):
         location = Location.objects.create(building="B", room_num="1", capacity=5, session=1)

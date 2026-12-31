@@ -73,8 +73,10 @@ def registration_problems(delegate, workshops):
                 Registration.objects.filter(workshop=w).count()
                 + FacilitatorRegistration.objects.filter(workshop=w).count()
             )
-            if taken >= w.location.capacity:
-                problems.append(f'"{w.title}" is full ({taken}/{w.location.capacity}).')
+            held = w.seats_held(delegate if delegate.pk else None)
+            if taken + held >= w.location.capacity:
+                note = f", {held} held by people checking out" if held else ""
+                problems.append(f'"{w.title}" is full ({taken}/{w.location.capacity}{note}).')
 
     return problems
 
@@ -215,7 +217,7 @@ class RegistrationAdmin(admin.ModelAdmin):
 class WorkshopPickAdmin(admin.ModelAdmin):
     # Read-only. Filter by payment status "Paid" to list people who paid but
     # never finished registering, along with the workshops they wanted.
-    list_display = ("delegate", "workshop", "payment_status", "saved_at")
+    list_display = ("delegate", "workshop", "payment_status", "saved_at", "held_until")
     list_filter = ("delegate__payment_status", "workshop__session")
     search_fields = (
         "delegate__user__first_name",

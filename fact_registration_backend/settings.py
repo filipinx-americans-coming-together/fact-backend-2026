@@ -305,6 +305,10 @@ EVENTBRITE_UIUC_TICKET_CLASS_IDS = {
     "bundle": env.list("EVENTBRITE_UIUC_TICKET_CLASS_BUNDLE", default=["mock-bundle-uiuc"]),
 }
 
+# How long saving workshops holds the seats while someone checks out. Keep it
+# longer than the Eventbrite events' own "time limit to complete order".
+SEAT_HOLD_MINUTES = env.int("SEAT_HOLD_MINUTES", default=15)
+
 # Shared secret for the read-only nametag export (GET /fact-admin/sheets/nametags/)
 # used by the nametag Google Sheet's Apps Script. Empty = endpoint disabled.
 SHEETS_API_KEY = env("SHEETS_API_KEY", default="")
