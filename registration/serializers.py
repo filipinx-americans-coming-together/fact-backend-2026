@@ -38,6 +38,9 @@ def serialize_workshop(workshop, include_fas=False):
         "location": json.JSONDecoder().decode(location_data),
         "facilitators": json.JSONDecoder().decode(facilitator_data),
         "registrations": registrations.count() + facilitator_registrations.count(),
+        # Kept apart from registrations: these seats come back if people
+        # don't pay in time.
+        "seats_held": workshop.seats_held(),
     }
 
     if include_fas:

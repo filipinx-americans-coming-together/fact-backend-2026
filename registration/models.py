@@ -1,5 +1,9 @@
+from datetime import timedelta
+
+from django.conf import settings
 from django.db import models
 from django.contrib.auth.models import User
+from django.utils import timezone
 
 
 class Location(models.Model):
@@ -79,6 +83,15 @@ class Workshop(models.Model):
 
     def __str__(self):
         return f"{self.title} - session {self.session}"
+
+    def seats_held(self, exclude_delegate=None):
+        """Seats set aside for delegates who are checking out right now."""
+        holds = WorkshopPick.objects.filter(
+            workshop=self, held_until__gt=timezone.now() - WorkshopPick.HOLD_GRACE
+        )
+        if exclude_delegate is not None:
+            holds = holds.exclude(delegate=exclude_delegate)
+        return holds.count()
 
 
 class School(models.Model):
@@ -219,13 +232,24 @@ class WorkshopPick(models.Model):
     """
     A workshop a delegate has chosen but isn't registered for yet, saved
     before they pay so a closed tab or failed checkout can't lose it.
-    Not a seat: picks never count toward capacity. Cleared when the delegate
+    Saving also holds the seat until `held_until`; after that the pick is
+    still remembered but anyone can take the seat. Cleared when the delegate
     is registered. A row here for a paid delegate means they paid but never
     finished registering.
     """
+    # The page counts down to held_until and then hides checkout. The seat is
+    # really kept this much longer, so a payment sent in the last seconds
+    # still finds it.
+    HOLD_GRACE = timedelta(minutes=5)
+
     delegate = models.ForeignKey(Delegate, on_delete=models.CASCADE)
     workshop = models.ForeignKey(Workshop, on_delete=models.CASCADE)
     saved_at = models.DateTimeField(auto_now_add=True)
+    held_until = models.DateTimeField(null=True, blank=True, db_index=True)
+
+    @staticmethod
+    def new_hold():
+        return timezone.now() + timedelta(minutes=settings.SEAT_HOLD_MINUTES)
 
     class Meta:
         constraints = [

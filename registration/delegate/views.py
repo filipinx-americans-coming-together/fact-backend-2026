@@ -39,7 +39,8 @@ logger = logging.getLogger(__name__)
 def _seat_problem(workshop, delegate=None):
     """
     Why `workshop` can't take one more person, or None if it can. Pass
-    `delegate` to leave out a seat they already hold.
+    `delegate` to leave out a seat they already have or are holding. Only a
+    guarantee while the caller has the workshop row locked.
     """
     # A workshop has no room until one is assigned in admin, and capacity
     # lives on the room.
@@ -55,6 +56,8 @@ def _seat_problem(workshop, delegate=None):
     )
     if taken >= workshop.location.capacity:
         return f"{workshop.title} is full"
+    if taken + workshop.seats_held(delegate) >= workshop.location.capacity:
+        return f"The last seats in {workshop.title} are held by people checking out right now"
 
     return None
 
@@ -69,13 +72,15 @@ def _lock_and_register_workshops(delegate, requested_ids, replace_existing):
     fact_admin's day-of registration endpoint so there's exactly one place
     this logic can go wrong.
 
-    replace_existing=True excludes the delegate's own current registrations
-    from the capacity count (re-picking a session you already hold isn't
-    "taking someone else's seat") and replaces them with `requested_ids`
-    atomically — used whenever the delegate might already have picks,
+    The delegate's own registrations and seat holds are left out of the
+    capacity count (re-picking a session you already hold isn't "taking
+    someone else's seat").
+
+    replace_existing=True replaces their current registrations with
+    `requested_ids` atomically — used whenever the delegate might already have picks,
     including a repeated press of Register.
     replace_existing=False just creates registrations for `requested_ids`
-    with no exclusion or cleanup — only for a delegate who can't have any
+    with no cleanup — only for a delegate who can't have any
     registrations yet (a day-of account created in the same request).
 
     Returns None on success, or a JsonResponse describing the first
@@ -90,9 +95,9 @@ def _lock_and_register_workshops(delegate, requested_ids, replace_existing):
 
         workshops_by_id = {
             w.pk: w
-            for w in Workshop.objects.select_for_update().filter(
-                pk__in=sorted(requested_ids)
-            )
+            for w in Workshop.objects.select_for_update()
+            .filter(pk__in=requested_ids)
+            .order_by("pk")
         }
 
         if len(workshops_by_id) != len(set(requested_ids)):
@@ -113,7 +118,7 @@ def _lock_and_register_workshops(delegate, requested_ids, replace_existing):
                 )
             sessions.append(workshop.session)
 
-            problem = _seat_problem(workshop, delegate if replace_existing else None)
+            problem = _seat_problem(workshop, delegate)
             if problem:
                 return JsonResponse({"message": problem}, status=409)
 
@@ -414,12 +419,19 @@ def delegates(request):
 
 
 def _serialize_picks(delegate):
-    picks = (
+    picks = list(
         WorkshopPick.objects.filter(delegate=delegate)
         .select_related("workshop__location")
         .order_by("workshop__session")
     )
+    # Seconds rather than a time, so a wrong clock on the delegate's device
+    # can't stretch or cut the countdown. 0 = saved but not held.
+    ends = [pick.held_until for pick in picks]
+    seconds = (
+        (min(ends) - timezone.now()).total_seconds() if ends and all(ends) else 0
+    )
     return {
+        "hold_seconds_left": max(0, int(seconds)),
         "picks": [
             {
                 "session": pick.workshop.session,
@@ -428,7 +440,7 @@ def _serialize_picks(delegate):
                 # Set when the workshop filled up (or lost its room) after
                 # the pick was saved, so the page can ask for a new pick
                 # before taking payment.
-                "problem": _seat_problem(pick.workshop),
+                "problem": _seat_problem(pick.workshop, delegate),
             }
             for pick in picks
         ]
@@ -438,13 +450,14 @@ def _serialize_picks(delegate):
 def delegate_picks(request):
     """
     GET: The logged-in delegate's saved workshop picks
-    PUT: Save picks before payment, replacing any saved earlier
+    PUT: Save picks before payment and hold those seats for
+        SEAT_HOLD_MINUTES, replacing any saved earlier. Sending the same
+        picks again restarts the hold.
     Required fields for PUT:
         - workshop_1_id, workshop_2_id
         - workshop_3_id (optional)
-    Needs no payment: saving happens before checkout. Saving does not hold a
-    seat; capacity is checked here so nobody pays for a workshop that is
-    already full, and checked again under a lock when they register.
+    Needs no payment: saving happens before checkout. All seats are held or
+    none are, and a failed save leaves the earlier picks and hold alone.
     Returns 400 for invalid data, 403 if not logged in as a delegate or
     registration is closed, 404 for an unknown workshop, 409 if a workshop is
     full or the delegate is already registered
@@ -494,9 +507,9 @@ def delegate_picks(request):
 
         workshops = {
             w.pk: w
-            for w in Workshop.objects.select_related("location").filter(
-                pk__in=requested.values()
-            )
+            for w in Workshop.objects.select_for_update()
+            .filter(pk__in=requested.values())
+            .order_by("pk")
         }
         for session, workshop_id in requested.items():
             workshop = workshops.get(workshop_id)
@@ -509,13 +522,16 @@ def delegate_picks(request):
                     {"message": f"{workshop.title} is not a Session {session} workshop"},
                     status=400,
                 )
-            problem = _seat_problem(workshop)
+            problem = _seat_problem(workshop, delegate)
             if problem:
                 return JsonResponse({"message": problem}, status=409)
 
+        held_until = WorkshopPick.new_hold()
         WorkshopPick.objects.filter(delegate=delegate).delete()
         WorkshopPick.objects.bulk_create(
-            WorkshopPick(delegate=delegate, workshop=workshops[workshop_id])
+            WorkshopPick(
+                delegate=delegate, workshop=workshops[workshop_id], held_until=held_until
+            )
             for workshop_id in requested.values()
         )
 
