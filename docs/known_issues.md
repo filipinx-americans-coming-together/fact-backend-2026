@@ -18,17 +18,11 @@ Open issues that are understood but deliberately not fixed yet. Last updated 202
 
 **When to fix:** once iTrust approves the SP registration, `SAML_MOCK_MODE=False` is set, and students get per-delegate codes from `POST /registration/uiuc-promo-code/`. Uncomment the block; the two tests should then pass again.
 
-## 2. Password reset crashes if two accounts share an email
+## 2. Accounts that differ only in letter case
 
-**Where:** `User.objects.get(email=email)` in:
-- `registration/delegate/views.py`: lines ~266, ~475 (request password reset) and ~540 (confirm reset)
-- `fact_admin/actions/views.py`: admin promote and admin password reset (lines ~446, ~545, ~594, ~659)
+**Fixed for new accounts:** emails are stored lowercase, and every lookup goes through `registration/accounts.py`, which ignores case. Password reset no longer crashes when two accounts share an email.
 
-**Problem:** Django's `User.email` isn't unique. If two `User` rows share an email, `.get()` raises `MultipleObjectsReturned`, which surfaces as a generic "Server error", and that person can't reset their password at all.
-
-**How likely:** low. Normal sign-up and `claim-order` reject an email that's already in use, so duplicates mostly come from accounts created by hand in the Django admin or from old data.
-
-**Fix when picked up:** handle multiple matches explicitly, e.g. prefer the account with a `Delegate` profile (or the admin account for the admin flows), or return a clear error; add a test that creates two users with the same email first.
+**Left over:** a database from 2026 or earlier can still hold twins (`Name@x.com` and `name@x.com`). They keep working, but should be merged: run `python manage.py mergeaccounts` for a report, then again with `--apply`.
 
 ## 3. Email verification isn't enforced by the backend
 

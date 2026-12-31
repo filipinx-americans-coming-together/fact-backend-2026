@@ -10,6 +10,7 @@ from django.core.validators import validate_email
 from django.core.exceptions import ValidationError
 
 from one_time_verification.models import PendingVerification
+from registration.accounts import normalize_email
 
 env = environ.Env()
 environ.Env.read_env()
@@ -23,7 +24,7 @@ def request_verification(request):
     """
     if request.method == "POST":
         data = json.loads(request.body)
-        email = data.get("email")
+        email = normalize_email(data.get("email"))
         email_subject = data.get("email_subject")
 
         if not email or email == "":
@@ -80,7 +81,7 @@ def verify(request):
     """
     if request.method == "POST":
         data = json.loads(request.body)
-        email = data.get("email")
+        email = normalize_email(data.get("email"))
         code = data.get("code")
 
         if not email or email == "":

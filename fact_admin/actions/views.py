@@ -24,6 +24,7 @@ from fact_admin.models import AdminPasswordReset, AdminPromotion, RegistrationFl
 from registration import serializers
 from registration.delegate.views import _create_delegate_account, _lock_and_register_workshops
 from registration.models import Delegate, Location, Registration, School, Workshop, Facilitator, FacilitatorContact
+from registration.accounts import find_user_by_email, normalize_email
 from registration.facilitator.emails import send_setup_email
 
 logger = logging.getLogger(__name__)
@@ -468,17 +469,17 @@ def promote_admin(request):
         return JsonResponse({"message": "method not allowed"}, status=405)
 
     data = json.loads(request.body)
-    email = data.get("email")
+    email = normalize_email(data.get("email"))
 
-    if not email or len(email) == 0:
+    if not email:
         return JsonResponse({"message": "Must provide email"}, status=400)
 
-    try:
-        target = User.objects.get(email=email)
-        is_new_account = False
-    except User.DoesNotExist:
+    target = find_user_by_email(email)
+    is_new_account = target is None
+    if is_new_account:
         target = _create_pending_admin_account(email)
-        is_new_account = True
+    # Mail goes to the address on the account, not the one typed here.
+    email = target.email
 
     if not is_new_account and target.groups.filter(name="FACTAdmin").exists():
         return JsonResponse({"message": "This user is already an admin"}, status=400)
@@ -572,9 +573,8 @@ def promote_admin_confirm(request):
     except AdminPromotion.DoesNotExist:
         return JsonResponse({"message": "Invalid or expired promotion link"}, status=409)
 
-    try:
-        target = User.objects.get(email=promotion.email)
-    except User.DoesNotExist:
+    target = find_user_by_email(promotion.email)
+    if target is None:
         promotion.delete()
         return JsonResponse({"message": "That account no longer exists"}, status=404)
 
@@ -597,6 +597,12 @@ def promote_admin_confirm(request):
     return JsonResponse({"message": "success"})
 
 
+def _find_admin_by_email(email):
+    """An admin can also have a delegate account under the same email."""
+    admins = User.objects.filter(groups__name="FACTAdmin")
+    return find_user_by_email(email, admins) or find_user_by_email(email)
+
+
 def reset_admin_password(request):
     """
     POST: Request that another FACTAdmin's password be reset (admin only).
@@ -616,15 +622,15 @@ def reset_admin_password(request):
         return JsonResponse({"message": "method not allowed"}, status=405)
 
     data = json.loads(request.body)
-    email = data.get("email")
+    email = normalize_email(data.get("email"))
 
-    if not email or len(email) == 0:
+    if not email:
         return JsonResponse({"message": "Must provide email"}, status=400)
 
-    try:
-        target = User.objects.get(email=email)
-    except User.DoesNotExist:
+    target = _find_admin_by_email(email)
+    if target is None:
         return JsonResponse({"message": "No account found with that email"}, status=404)
+    email = target.email
 
     if not target.groups.filter(name="FACTAdmin").exists():
         return JsonResponse(
@@ -686,9 +692,8 @@ def reset_admin_password_confirm(request):
     except AdminPasswordReset.DoesNotExist:
         return JsonResponse({"message": "Invalid or expired reset link"}, status=409)
 
-    try:
-        target = User.objects.get(email=reset.email)
-    except User.DoesNotExist:
+    target = _find_admin_by_email(reset.email)
+    if target is None:
         reset.delete()
         return JsonResponse({"message": "That account no longer exists"}, status=404)
 

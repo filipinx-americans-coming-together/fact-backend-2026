@@ -17,6 +17,13 @@ from django.db import transaction
 
 from fact_admin.models import RegistrationFlag
 from registration import serializers
+from registration.accounts import (
+    authenticate_delegate,
+    change_email,
+    email_in_use,
+    find_user_by_email,
+    normalize_email,
+)
 from registration.models import (
     Delegate,
     FacilitatorRegistration,
@@ -273,15 +280,16 @@ def delegate_me(request):
             user.last_name = l_name
 
         if email and len(email) > 0:
+            email = normalize_email(email)
             try:
                 validate_email(email)
             except ValidationError:
                 return JsonResponse({"message": "Invalid email"}, status=400)
 
-            if email != user.email and User.objects.filter(email=email).exists():
+            if email_in_use(email, exclude=user):
                 return JsonResponse({"message": "Email already in use"}, status=400)
 
-            user.email = email
+            change_email(user, email)
 
         if new_password:
             if not authenticate(username=user.username, password=password):
@@ -561,12 +569,13 @@ def _create_delegate_account(f_name, l_name, email, password, pronouns, year, sc
             {"message": "Last name must be at least one character"}, status=400
         )
 
+    email = normalize_email(email)
     try:
         validate_email(email)
     except ValidationError:
         return None, JsonResponse({"message": "Invalid email"}, status=400)
 
-    if User.objects.filter(email=email).exists():
+    if email_in_use(email):
         return None, JsonResponse({"message": "Email already in use"}, status=409)
 
     try:
@@ -653,12 +662,13 @@ def login_delegate(request):
         if password is None or len(password) == 0:
             return JsonResponse({"message": "Must provide password"}, status=400)
 
-        user = authenticate(username=email, password=password)
+        user = authenticate_delegate(request, email, password)
 
         if user is None:
             return JsonResponse({"message": "Invalid credentials"}, status=400)
 
-        login(request, user)
+        # authenticate_delegate returns the plain user, so name the backend.
+        login(request, user, backend="django.contrib.auth.backends.ModelBackend")
 
         return HttpResponse(
             serializers.serialize_user(user), content_type="application/json"
@@ -696,9 +706,8 @@ def request_password_reset(request):
             return JsonResponse({"message": "Must provide email"}, status=400)
 
         # return "success" even if no connected user exists
-        try:
-            user = User.objects.get(email=email)
-        except User.DoesNotExist:
+        user = find_user_by_email(email)
+        if user is None:
             return JsonResponse(
                 {
                     "message": "If email is connected to account, reset password link has been sent"
@@ -709,7 +718,7 @@ def request_password_reset(request):
         token = token_generator.make_token(user)
 
         reset = PasswordReset(
-            email=email,
+            email=user.email,
             token=token,
             expiration=timezone.now() + timezone.timedelta(minutes=15),
         )
@@ -721,7 +730,7 @@ def request_password_reset(request):
         subject = "FACT Account Password Reset"
         body = f"Hi {user.first_name}. You are receiving this email because you requested a password reset. Click on the link to create a new password\n\n{reset_url}\n\n If you didn't request a password reset, you can ignore this email. Your password will not be changed. This link will expire in 15 minutes."
         from_email = env("EMAIL_HOST_USER")
-        to_email = [email]
+        to_email = [user.email]
 
         send_mail(subject, body, from_email, to_email)
 
@@ -762,7 +771,9 @@ def reset_password(request):
             email = reset.email
             reset.delete()
 
-            user = User.objects.get(email=email)
+            user = find_user_by_email(email)
+            if user is None:
+                raise User.DoesNotExist
             user.set_password(password)
             user.save()
         except (PasswordReset.DoesNotExist, User.DoesNotExist):
