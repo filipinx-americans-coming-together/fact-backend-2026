@@ -3,7 +3,9 @@ import json
 from django.http import HttpResponse, JsonResponse
 from django.core import serializers
 from django.contrib.auth.models import User
-from django.contrib.auth import authenticate, login
+from django.contrib.auth import login
+
+from registration.accounts import authenticate_username
 
 
 def login_admin(request):
@@ -27,7 +29,7 @@ def login_admin(request):
         if password is None or len(password) == 0:
             return JsonResponse({"message": "Must provide password"}, status=400)
 
-        user = authenticate(username=username, password=password)
+        user = authenticate_username(request, username, password)
 
         if user is None:
             return JsonResponse({"message": "Invalid credentials"}, status=400)

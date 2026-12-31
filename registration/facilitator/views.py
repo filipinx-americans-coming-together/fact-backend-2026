@@ -15,6 +15,12 @@ from django.contrib.auth.tokens import PasswordResetTokenGenerator
 from django.contrib.auth.password_validation import validate_password
 
 from registration import serializers
+from registration.accounts import (
+    authenticate_username,
+    change_email,
+    email_in_use,
+    normalize_email,
+)
 from registration.models import (
     AccountSetUp,
     Facilitator,
@@ -70,15 +76,16 @@ def facilitators(request):
             user.last_name = l_name
 
         if email and len(email) > 0:
+            email = normalize_email(email)
             try:
                 validate_email(email)
             except ValidationError:
                 return JsonResponse({"message": "Invalid email"}, status=400)
 
-            if email != user.email and User.objects.filter(email=email).exists():
+            if email_in_use(email, exclude=user):
                 return JsonResponse({"message": "Email already in use"}, status=400)
 
-            user.email = email
+            change_email(user, email)
 
         if new_password:
             if not authenticate(username=user.username, password=password):
@@ -141,12 +148,13 @@ def facilitators(request):
                 {"message": "Last name must be at least one character"}, status=400
             )
 
+        email = normalize_email(email)
         try:
             validate_email(email)
         except ValidationError:
             return JsonResponse({"message": "Invalid email"}, status=400)
 
-        if User.objects.filter(email=email).exists():
+        if email_in_use(email):
             return JsonResponse({"message": "Email already in use"}, status=400)
 
         try:
@@ -236,6 +244,7 @@ def facilitator_account_set_up(request):
         if not email or email == "":
             return JsonResponse({"message": "Must provide email"}, status=400)
 
+        email = normalize_email(email)
         try:
             validate_email(email)
         except ValidationError:
@@ -299,7 +308,7 @@ def login_facilitator(request):
         if password is None or len(password) == 0:
             return JsonResponse({"message": "Must provide password"}, status=400)
 
-        user = authenticate(username=username, password=password)
+        user = authenticate_username(request, username, password)
 
         if user is None:
             return JsonResponse({"message": "Invalid credentials"}, status=400)
