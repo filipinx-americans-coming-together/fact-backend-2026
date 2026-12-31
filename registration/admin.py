@@ -19,6 +19,7 @@ from .models import (
     Delegate,
     Registration,
     UIUCPromoCode,
+    WorkshopPick,
 )
 
 
@@ -208,6 +209,31 @@ class RegistrationAdmin(admin.ModelAdmin):
     @admin.display(description="Session", ordering="workshop__session")
     def workshop_session(self, obj):
         return obj.workshop.session
+
+
+@admin.register(WorkshopPick)
+class WorkshopPickAdmin(admin.ModelAdmin):
+    # Read-only. Filter by payment status "Paid" to list people who paid but
+    # never finished registering, along with the workshops they wanted.
+    list_display = ("delegate", "workshop", "payment_status", "saved_at")
+    list_filter = ("delegate__payment_status", "workshop__session")
+    search_fields = (
+        "delegate__user__first_name",
+        "delegate__user__last_name",
+        "delegate__user__email",
+        "delegate__eventbrite_order_id",
+    )
+    list_select_related = ("delegate__user", "workshop")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    @admin.display(description="Payment", ordering="delegate__payment_status")
+    def payment_status(self, obj):
+        return obj.delegate.get_payment_status_display()
 
 
 @admin.register(UIUCPromoCode)

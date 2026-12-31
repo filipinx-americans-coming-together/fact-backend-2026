@@ -26,6 +26,7 @@ from registration.models import (
     Registration,
     School,
     Workshop,
+    WorkshopPick,
 )
 
 
@@ -33,6 +34,29 @@ env = environ.Env()
 environ.Env.read_env()
 
 logger = logging.getLogger(__name__)
+
+
+def _seat_problem(workshop, delegate=None):
+    """
+    Why `workshop` can't take one more person, or None if it can. Pass
+    `delegate` to leave out a seat they already hold.
+    """
+    # A workshop has no room until one is assigned in admin, and capacity
+    # lives on the room.
+    if workshop.location is None:
+        return f"{workshop.title} isn't open for registration yet"
+
+    registrations = Registration.objects.filter(workshop=workshop)
+    if delegate is not None:
+        registrations = registrations.exclude(delegate=delegate)
+    taken = (
+        registrations.count()
+        + FacilitatorRegistration.objects.filter(workshop=workshop).count()
+    )
+    if taken >= workshop.location.capacity:
+        return f"{workshop.title} is full"
+
+    return None
 
 
 def _lock_and_register_workshops(delegate, requested_ids, replace_existing):
@@ -89,26 +113,9 @@ def _lock_and_register_workshops(delegate, requested_ids, replace_existing):
                 )
             sessions.append(workshop.session)
 
-            registrations = Registration.objects.filter(workshop_id=workshop_id)
-            if replace_existing:
-                registrations = registrations.exclude(delegate=delegate)
-            registrations_count = (
-                registrations.count()
-                + FacilitatorRegistration.objects.filter(workshop_id=workshop_id).count()
-            )
-
-            # A workshop has no room until one is assigned in admin, and
-            # capacity lives on the room.
-            if workshop.location is None:
-                return JsonResponse(
-                    {"message": f"{workshop.title} isn't open for registration yet"},
-                    status=409,
-                )
-
-            if registrations_count >= workshop.location.capacity:
-                return JsonResponse(
-                    {"message": f"{workshop.title} is full"}, status=409
-                )
+            problem = _seat_problem(workshop, delegate if replace_existing else None)
+            if problem:
+                return JsonResponse({"message": problem}, status=409)
 
         if replace_existing:
             Registration.objects.filter(delegate=delegate).delete()
@@ -117,6 +124,9 @@ def _lock_and_register_workshops(delegate, requested_ids, replace_existing):
             Registration.objects.create(
                 delegate=delegate, workshop=workshops_by_id[workshop_id]
             )
+
+        # They're registered now, so the saved picks have done their job.
+        WorkshopPick.objects.filter(delegate=delegate).delete()
 
     return None
 
@@ -348,6 +358,116 @@ def delegates(request):
         )
     else:
         return JsonResponse({"message": "Method not allowed"}, status=405)
+
+
+def _serialize_picks(delegate):
+    picks = (
+        WorkshopPick.objects.filter(delegate=delegate)
+        .select_related("workshop__location")
+        .order_by("workshop__session")
+    )
+    return {
+        "picks": [
+            {
+                "session": pick.workshop.session,
+                "workshop_id": pick.workshop_id,
+                "title": pick.workshop.title,
+                # Set when the workshop filled up (or lost its room) after
+                # the pick was saved, so the page can ask for a new pick
+                # before taking payment.
+                "problem": _seat_problem(pick.workshop),
+            }
+            for pick in picks
+        ]
+    }
+
+
+def delegate_picks(request):
+    """
+    GET: The logged-in delegate's saved workshop picks
+    PUT: Save picks before payment, replacing any saved earlier
+    Required fields for PUT:
+        - workshop_1_id, workshop_2_id
+        - workshop_3_id (optional)
+    Needs no payment: saving happens before checkout. Saving does not hold a
+    seat; capacity is checked here so nobody pays for a workshop that is
+    already full, and checked again under a lock when they register.
+    Returns 400 for invalid data, 403 if not logged in as a delegate or
+    registration is closed, 404 for an unknown workshop, 409 if a workshop is
+    full or the delegate is already registered
+    """
+    user = request.user
+
+    if request.method not in ("GET", "PUT"):
+        return JsonResponse({"message": "Method not allowed"}, status=405)
+
+    if not user.is_authenticated or not hasattr(user, "delegate"):
+        return JsonResponse({"message": "No delegate logged in"}, status=403)
+
+    delegate = user.delegate
+
+    if request.method == "GET":
+        return JsonResponse(_serialize_picks(delegate))
+
+    if RegistrationFlag.objects.filter(
+        label="registration-closed", value=True
+    ).exists():
+        return JsonResponse({"message": "Registration is closed"}, status=403)
+
+    try:
+        data = json.loads(request.body)
+        requested = {
+            session: int(data[f"workshop_{session}_id"])
+            for session in (1, 2, 3)
+            if data.get(f"workshop_{session}_id") not in (None, "", -1, "-1")
+        }
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse({"message": "Invalid workshop picks"}, status=400)
+
+    if 1 not in requested or 2 not in requested:
+        return JsonResponse(
+            {"message": "Pick a workshop for Session 1 and Session 2"}, status=400
+        )
+
+    with transaction.atomic():
+        # One save at a time per person, and never alongside their own
+        # registration, which clears picks under the same lock.
+        Delegate.objects.select_for_update().get(pk=delegate.pk)
+
+        if Registration.objects.filter(delegate=delegate).exists():
+            return JsonResponse(
+                {"message": "You're already registered for workshops"}, status=409
+            )
+
+        workshops = {
+            w.pk: w
+            for w in Workshop.objects.select_related("location").filter(
+                pk__in=requested.values()
+            )
+        }
+        for session, workshop_id in requested.items():
+            workshop = workshops.get(workshop_id)
+            if workshop is None:
+                return JsonResponse(
+                    {"message": "Requested workshop not found"}, status=404
+                )
+            if workshop.session != session:
+                return JsonResponse(
+                    {"message": f"{workshop.title} is not a Session {session} workshop"},
+                    status=400,
+                )
+            problem = _seat_problem(workshop)
+            if problem:
+                return JsonResponse({"message": problem}, status=409)
+
+        WorkshopPick.objects.filter(delegate=delegate).delete()
+        WorkshopPick.objects.bulk_create(
+            WorkshopPick(delegate=delegate, workshop=workshops[workshop_id])
+            for workshop_id in requested.values()
+        )
+
+    return JsonResponse(_serialize_picks(delegate))
+
 
 def _create_delegate_account(f_name, l_name, email, password, pronouns, year, school_id, other_school_name):
     """

@@ -34,6 +34,7 @@ urlpatterns = [
         name="register_facilitator",
     ),
     path("delegates/me/", delegate_views.delegate_me, name="delegates_me"),
+    path("delegates/me/picks/", delegate_views.delegate_picks, name="delegates_picks"),
     path("delegates/", delegate_views.delegates, name="delegates"),
     path("delegates/create-account", delegate_views.create_delegate, name="delegates_create"),
     path("delegates/login/", delegate_views.login_delegate, name="delegates_login"),
