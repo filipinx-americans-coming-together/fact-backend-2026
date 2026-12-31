@@ -2,7 +2,7 @@ from unittest.mock import patch
 
 from django.forms import model_to_dict
 from django.db import IntegrityError, transaction
-from django.test import Client, TestCase, override_settings
+from django.test import Client, TestCase
 from django.contrib.auth.models import User
 from django.urls import reverse
 
@@ -815,17 +815,12 @@ class DelegatePicks(TestCase):
         self.assertEqual(self.put(self.body()).status_code, 200)
         self.assertEqual(self.saved(other), {"s1 a", "s2 a", "s3 a"})
 
-    @override_settings(EVENTBRITE_MOCK_MODE=True)
-    def test_picks_survive_payment_and_clear_on_registration(self):
+    def test_registering_clears_picks_and_blocks_new_ones(self):
         self.put(self.body())
-        response = self.client.post(
-            reverse("registration:verify_payment"),
-            {"order_id": "MOCK_ORDER_bundle_none"},
-            content_type="application/json",
+        Delegate.objects.filter(pk=self.delegate.pk).update(
+            payment_status=Delegate.PaymentStatus.PAID,
+            ticket_type=Delegate.TicketType.BUNDLE,
         )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(self.saved(), {"s1 a", "s2 a", "s3 a"})
-
         response = self.client.post(
             reverse("registration:delegates"), self.body(), content_type="application/json"
         )

@@ -131,6 +131,80 @@ def _lock_and_register_workshops(delegate, requested_ids, replace_existing):
     return None
 
 
+def _send_confirmation_email(user):
+    """
+    Emails a delegate the workshops they're registered for. Never raises:
+    they're already registered, so a failed email must not look like a
+    failed registration.
+    """
+    registrations = (
+        Registration.objects.filter(delegate=user.delegate)
+        .select_related("workshop")
+        .order_by("workshop__session")
+    )
+    registration_details = "".join(
+        f"Session {r.workshop.session}: {r.workshop.title}\n" for r in registrations
+    )
+    subject = f"FACT 2026 Registration Confirmation - {user.first_name} {user.last_name}"
+    body = f"Thank you for registering for FACT 2026!\n\nYou have registered for the following workshops\n\n{registration_details}\nTo update your personal information, change workshops, and view up to date conference information, visit fact.psauiuc.org/my-fact/dashboard.\nWant to connect with other delegates? Follow @factcommitments on Instagram to see who's committed to FACT!\nFill out https://forms.gle/kdNzP5bDyxdtPxSG8 to be posted!"
+
+    try:
+        send_mail(subject, body, env("EMAIL_HOST_USER"), [user.email])
+    except Exception:
+        logger.exception("Confirmation email to delegate %s failed", user.delegate.pk)
+
+
+def register_saved_picks(delegate):
+    """
+    Registers a paid delegate for the workshops they saved before paying:
+    every session or none. Call it after the payment has been committed. It
+    never raises, because a full workshop or a bug here must not undo or hide
+    a real payment; the picks stay saved so the delegate can finish by hand.
+
+    Safe to call again for the same delegate. Doesn't check the
+    registration-closed flag: picks can only be saved while registration is
+    open, so someone who paid as it closed still gets their workshops.
+
+    Returns (registered, problem). `problem` is a message for the delegate,
+    or None when they're registered or simply have nothing to register.
+    """
+    try:
+        with transaction.atomic():
+            # Held across the reads and the write, so two verifications of
+            # one payment can't both register and email the delegate.
+            delegate = Delegate.objects.select_for_update().get(pk=delegate.pk)
+
+            if Registration.objects.filter(delegate=delegate).exists():
+                return True, None
+
+            if delegate.payment_status != Delegate.PaymentStatus.PAID or (
+                delegate.ticket_type
+                not in (Delegate.TicketType.WORKSHOP, Delegate.TicketType.BUNDLE)
+            ):
+                return False, None
+
+            picks = list(
+                WorkshopPick.objects.filter(delegate=delegate).values_list(
+                    "workshop_id", "workshop__session"
+                )
+            )
+            # A deleted workshop takes its pick with it.
+            if not {1, 2} <= {session for _, session in picks}:
+                return False, None
+
+            error = _lock_and_register_workshops(
+                delegate, [workshop_id for workshop_id, _ in picks], replace_existing=True
+            )
+            if error:
+                return False, json.loads(error.content)["message"]
+    except Exception:
+        logger.exception("Registering saved picks for delegate %s failed", delegate.pk)
+        return False, "We couldn't save your workshops"
+
+    _send_confirmation_email(delegate.user)
+    return True, None
+
+
 def delegate_me(request):
     """
     GET: Get current delegate profile
@@ -330,28 +404,7 @@ def delegates(request):
         except Exception:
             return JsonResponse({"message": "Server error during registration"}, status=500)
 
-        workshop_details = {}
-        for workshop_id in workshop_ids:
-            workshop = Workshop.objects.get(pk=workshop_id)
-            workshop_details[workshop.session] = workshop.title
-
-        # send email
-        subject = f"FACT 2026 Registration Confirmation - {user.first_name} {user.last_name}"
-
-        registration_details = ""
-        for session in workshop_details:
-            registration_details += f"Session {session}: {workshop_details[session]}\n"
-
-        body = f"Thank you for registering for FACT 2026!\n\nYou have registered for the following workshops\n\n{registration_details}\nTo update your personal information, change workshops, and view up to date conference information, visit fact.psauiuc.org/my-fact/dashboard.\nWant to connect with other delegates? Follow @factcommitments on Instagram to see who's committed to FACT!\nFill out https://forms.gle/kdNzP5bDyxdtPxSG8 to be posted!"
-        from_email = env("EMAIL_HOST_USER")
-        to_email = [user.email]
-
-        # The workshops are already saved, so a failed email must not look
-        # like a failed registration.
-        try:
-            send_mail(subject, body, from_email, to_email)
-        except Exception:
-            logger.exception("Confirmation email to delegate %s failed", delegate.pk)
+        _send_confirmation_email(user)
 
         return HttpResponse(
             serializers.serialize_user(user), content_type="application/json"
