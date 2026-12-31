@@ -8,7 +8,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 from django_ratelimit.decorators import ratelimit
 
-from registration.delegate.views import _create_delegate_account
+from registration.delegate.views import _create_delegate_account, register_saved_picks
 from registration.models import Delegate, UIUCPromoCode
 from registration.payment import eventbrite_client
 from registration.payment.eventbrite_client import EventbriteError, OrderNotFoundError
@@ -96,6 +96,22 @@ def uiuc_promo_code(request):
     return JsonResponse({"code": promo.code, "ticket_type": promo.ticket_type})
 
 
+def _paid_response(delegate):
+    """
+    Finishes registration from the delegate's saved picks and reports both
+    results. The payment stands whatever happens to the registration.
+    """
+    registered, problem = register_saved_picks(delegate)
+    return JsonResponse(
+        {
+            "payment_status": delegate.payment_status,
+            "ticket_type": delegate.ticket_type,
+            "registered": registered,
+            "registration_problem": problem,
+        }
+    )
+
+
 @require_POST
 @ratelimit(key="user_or_ip", rate="20/h", block=True)
 def verify_payment(request):
@@ -103,7 +119,9 @@ def verify_payment(request):
     POST /registration/verify-payment/
     Body: {"order_id": "..."}
 
-    Verifies an Eventbrite order server-side and marks the delegate paid.
+    Verifies an Eventbrite order server-side, marks the delegate paid and
+    registers them for the workshops they saved before paying. Sending the
+    same order again retries the registration.
     ticket_type is never trusted from the client — it is always derived
     from the order itself.
     """
@@ -118,9 +136,7 @@ def verify_payment(request):
 
     if delegate.payment_status == Delegate.PaymentStatus.PAID:
         if delegate.eventbrite_order_id == order_id:
-            return JsonResponse(
-                {"payment_status": delegate.payment_status, "ticket_type": delegate.ticket_type}
-            )
+            return _paid_response(delegate)
         return JsonResponse(
             {"message": "Delegate is already paid for a different order"}, status=409
         )
@@ -187,7 +203,7 @@ def verify_payment(request):
     except IntegrityError:
         return JsonResponse({"message": "This order has already been used"}, status=409)
 
-    return JsonResponse({"payment_status": delegate.payment_status, "ticket_type": delegate.ticket_type})
+    return _paid_response(delegate)
 
 
 def _order_hint(order_id):
